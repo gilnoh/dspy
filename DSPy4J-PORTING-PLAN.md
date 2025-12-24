@@ -10,6 +10,22 @@ DSPy is a framework for programming language models declaratively, providing:
 
 **Scope**: ~135 Python files, ~24,000 lines of code in the core `dspy` package
 
+**Target**: JDK 21+, Pure Java, Maven build
+
+---
+
+## Decisions Made
+
+| Decision Point | Choice | Rationale |
+|----------------|--------|-----------|
+| **LM Provider** | OpenAI/Azure OpenAI first, LangChain4j for abstraction | Primary use case; LangChain4j provides mature multi-provider support |
+| **Signature Approach** | Hybrid (Annotations + Builder) | Type safety where possible, flexibility where needed |
+| **Build System** | Maven | Standard, widely understood, "normal Java" approach |
+| **Async Model** | CompletableFuture | Standard Java async, well-understood by all Java developers |
+| **Testing** | JUnit 5 | De facto standard for modern Java testing |
+| **Code Execution** | Sandboxed via GraalJS (optional sub-module) | Security-conscious, opt-in feature |
+| **Optimizer Priority** | BootstrapFewShot → GEPA → MIPROv2 | Core first, then hot features, then complex ones |
+
 ---
 
 ## 1. Architecture Overview
@@ -33,20 +49,241 @@ DSPy is a framework for programming language models declaratively, providing:
 ├─────────────────────────────────────────────────────────────────────┤
 │                        LM Client Layer                               │
 │  ┌─────────────────────────────────────────────────────────────┐    │
-│  │  LM → LiteLLM → OpenAI/Anthropic/Azure/etc.                 │    │
-│  │  Caching (diskcache), Retry (tenacity), Streaming           │    │
+│  │  LM → LangChain4j/Custom → OpenAI/Azure OpenAI              │    │
+│  │  Caching (Caffeine), Retry (Resilience4j), Streaming        │    │
 │  └─────────────────────────────────────────────────────────────┘    │
 ├─────────────────────────────────────────────────────────────────────┤
 │                      Utilities & Infrastructure                      │
-│  Settings (thread-local), Callbacks, Usage Tracking, Serialization  │
+│  Settings (ThreadLocal), Callbacks, Usage Tracking, Serialization   │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 2. Component Analysis
+## 2. Detailed Technical Answers
 
-### 2.1 Core Primitives (Priority: HIGH)
+### 2.1 Code Execution (ProgramOfThought/CodeAct) - Security Analysis
+
+**What it does**: DSPy's `ProgramOfThought` module asks the LM to generate Python code, then **executes that code** to compute answers. This is powerful for math/data problems.
+
+**How Python DSPy handles security**:
+- Uses **Deno + Pyodide** sandbox (see `dspy/primitives/python_interpreter.py`)
+- Deno runs with explicit permission flags (`--allow-read`, `--allow-net`, etc.)
+- Code runs in WebAssembly-based Pyodide, isolated from the host system
+- File system access is virtualized and explicitly mounted
+
+**The Dangers**:
+
+| Risk | Severity | Example |
+|------|----------|---------|
+| **Arbitrary code execution** | Critical | LM generates `os.system("rm -rf /")` |
+| **Data exfiltration** | High | Code reads secrets, sends to external server |
+| **Resource exhaustion** | Medium | Infinite loops, memory bombs |
+| **Side effects** | Medium | Code modifies files, makes network calls |
+| **Prompt injection** | High | User input manipulates generated code |
+
+**Why this feature is useful**:
+- **Mathematical reasoning**: LM writes code to compute complex calculations
+- **Data processing**: Generate pandas/numpy code for analysis
+- **Verified computation**: Code output is deterministic, unlike LM text
+
+**Java Approach Options**:
+
+**Option A: GraalJS Sandbox (Recommended)**
+```java
+// Use GraalVM's JavaScript engine with sandboxing
+Context context = Context.newBuilder("js")
+    .option("engine.WarnInterpreterOnly", "false")
+    .allowIO(false)           // No file access
+    .allowNativeAccess(false) // No native calls
+    .allowCreateThread(false) // No threading
+    .allowHostAccess(HostAccess.NONE) // No Java interop
+    .build();
+
+Value result = context.eval("js", generatedCode);
+```
+- Pros: Mature sandboxing, built into GraalVM
+- Cons: JavaScript not Python (but LLMs handle both well)
+
+**Option B: Separate JVM Process**
+```java
+// Spawn isolated JVM with SecurityManager
+ProcessBuilder pb = new ProcessBuilder("java",
+    "-Djava.security.manager",
+    "-Djava.security.policy=sandbox.policy",
+    "-jar", "executor.jar");
+```
+- Pros: Full isolation
+- Cons: Overhead, complexity
+
+**Option C: Defer/Optional Sub-module**
+- Make `ProgramOfThought` a separate Maven module
+- Users opt-in by adding the dependency
+- Clearly document security implications
+
+**My Recommendation**:
+- **Phase 1-3**: Skip code execution entirely
+- **Phase 4**: Implement as optional sub-module with GraalJS
+- **Always**: Document security risks prominently, require explicit opt-in
+
+### 2.2 Optimizer Dependencies Analysis
+
+**BootstrapFewShot**:
+- **No external optimization library needed**
+- Pure algorithmic: samples examples, runs teacher, collects good traces
+- ~270 LOC, straightforward to port
+
+**GEPA** (Generalized Evolutionary Prompt Adaptation):
+- **Depends on external `gepa` Python package** (https://github.com/gepa-ai/gepa)
+- GEPA is an evolutionary optimizer using reflection to evolve prompts
+- The `gepa` library itself is ~2000+ LOC
+- **Options for Java**:
+  1. **Port the `gepa` library to Java** (sub-project) - Full control
+  2. **Use JNI/GraalPython** to call Python gepa - Complexity, defeats "pure Java"
+  3. **Reimplement the algorithm** - gepa core is evolutionary search + LM-based reflection, feasible
+
+**MIPROv2**:
+- **Depends on `optuna`** (Bayesian hyperparameter optimization library)
+- Uses Optuna's TPE (Tree-structured Parzen Estimator) sampler
+- ~800 LOC in DSPy, but relies heavily on optuna's optimization
+- **Options for Java**:
+  1. **Use Tribuo** (Oracle's ML library) - has some optimization
+  2. **Use Smile** (Statistical Machine Intelligence) - optimization utilities
+  3. **Custom TPE implementation** - TPE is well-documented, ~500 LOC
+  4. **Simplify to random/grid search first** - Get working, optimize later
+
+**Recommended Priority**:
+1. ✅ **BootstrapFewShot** - No dependencies, essential
+2. ✅ **GEPA** - Port gepa library as sub-project (it's the "hot" optimizer)
+3. ⏳ **MIPROv2** - Defer, implement with simplified sampler first
+
+### 2.3 Maven vs Gradle
+
+| Aspect | Maven | Gradle |
+|--------|-------|--------|
+| **Learning curve** | Lower (XML, declarative) | Higher (Groovy/Kotlin DSL) |
+| **Build speed** | Slower | Faster (incremental, daemon) |
+| **Flexibility** | Less (convention over config) | More (imperative scripting) |
+| **IDE support** | Excellent | Excellent |
+| **Industry adoption** | Very high | Growing (Android default) |
+| **Multi-module projects** | Good | Better |
+| **Dependency management** | Mature | Mature |
+| **Play Framework** | Works via SBT/Maven | Works via plugins |
+
+**Benefits of Gradle**:
+- Faster incremental builds (matters for large projects)
+- Kotlin DSL is more type-safe than XML
+- Better for complex build logic
+- Default for Android/Kotlin projects
+
+**Benefits of Maven**:
+- More "normal Java" - universally understood
+- Simpler mental model for straightforward projects
+- More examples/documentation available
+- Your existing experience
+
+**My Recommendation**: **Maven** for this project
+- DSPy4J is a library, not a complex multi-module application (initially)
+- "Normal Java" goal aligns with Maven
+- Simpler for contributors to understand
+- We can always migrate to Gradle later if needed
+
+### 2.4 Virtual Threads vs CompletableFuture - Clarification
+
+Let me clarify what I meant:
+
+**Traditional Async (CompletableFuture)**:
+```java
+public CompletableFuture<Prediction> predictAsync(String question) {
+    return CompletableFuture.supplyAsync(() -> {
+        // This blocks a platform thread while waiting for HTTP response
+        Response response = httpClient.send(request);
+        return parsePrediction(response);
+    }, executor);
+}
+
+// Usage - caller must handle futures
+predict.predictAsync("What is 2+2?")
+    .thenApply(pred -> processResult(pred))
+    .exceptionally(ex -> handleError(ex));
+```
+
+**Virtual Threads (JDK 21+)**:
+```java
+public Prediction predict(String question) {
+    // Looks synchronous, but when run on virtual thread:
+    // - Thread is "parked" during HTTP wait (not blocking OS thread)
+    // - Millions of concurrent calls possible
+    Response response = httpClient.send(request);  // Blocks virtual thread, not platform thread
+    return parsePrediction(response);
+}
+
+// Usage - simple sync API, but scales
+try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+    List<Future<Prediction>> futures = questions.stream()
+        .map(q -> executor.submit(() -> predict.predict(q)))
+        .toList();
+}
+```
+
+**The "simpler" argument**:
+- API surface is synchronous (no `.thenApply()` chains)
+- Error handling is try/catch (no `.exceptionally()`)
+- Debugging shows normal stack traces
+- Code reads top-to-bottom
+
+**Why I recommend CompletableFuture for DSPy4J**:
+1. **Your familiarity** - You're already comfortable with it
+2. **Explicit async boundaries** - Clear about what's async
+3. **Composability** - `.thenCombine()`, `.allOf()` etc. are powerful
+4. **Compatibility** - Works with older JDKs if needed
+
+**Hybrid approach** (what I'd suggest):
+```java
+public interface Predict {
+    // Sync version (can be run on virtual thread for scaling)
+    Prediction call(Map<String, Object> inputs);
+
+    // Async version for explicit async patterns
+    CompletableFuture<Prediction> callAsync(Map<String, Object> inputs);
+}
+
+// Implementation
+public CompletableFuture<Prediction> callAsync(Map<String, Object> inputs) {
+    return CompletableFuture.supplyAsync(() -> call(inputs), executor);
+}
+```
+
+Users who want virtual threads can configure the executor:
+```java
+var executor = Executors.newVirtualThreadPerTaskExecutor();
+dspy.configure(executor);
+```
+
+### 2.5 JUnit 5 - Confirmed
+
+Yes, **JUnit 5 (Jupiter)** is the standard. We'll use:
+
+```xml
+<dependency>
+    <groupId>org.junit.jupiter</groupId>
+    <artifactId>junit-jupiter</artifactId>
+    <version>5.10.0</version>
+    <scope>test</scope>
+</dependency>
+```
+
+Plus:
+- **AssertJ** for fluent assertions
+- **Mockito** for mocking LM calls
+- **Testcontainers** (optional) for integration tests
+- **WireMock** for mocking HTTP endpoints
+
+---
+
+## 3. Component Analysis
+
+### 3.1 Core Primitives (Priority: HIGH)
 
 | Component | Python LOC | Complexity | Java Equivalent Notes |
 |-----------|------------|------------|----------------------|
@@ -59,7 +296,7 @@ DSPy is a framework for programming language models declaratively, providing:
 **Python-Specific Challenge**: The `ProgramMeta` metaclass ensures `_base_init()` runs before `__init__`.
 **Java Solution**: Use abstract class with final constructor that calls template methods, or use a factory pattern.
 
-### 2.2 Signature System (Priority: HIGH)
+### 3.2 Signature System (Priority: HIGH)
 
 | Component | Python LOC | Complexity | Java Equivalent Notes |
 |-----------|------------|------------|----------------------|
@@ -74,27 +311,25 @@ DSPy is a framework for programming language models declaratively, providing:
 4. **AST parsing**: Parsing string signature syntax into typed fields
 
 **Java Solutions**:
-1. Use **Jackson** or **Gson** for JSON, validation via **Jakarta Bean Validation** (JSR-380)
-2. Use **Builder pattern** + generics, or bytecode generation (ByteBuddy) for dynamic signatures
+1. Use **Jackson** for JSON, validation via **Jakarta Bean Validation** (JSR-380)
+2. **Hybrid approach**: Annotations for static, Builder for dynamic
 3. No direct equivalent - require explicit type registration
-4. Use simple string parsing or ANTLR for signature DSL
+4. Simple regex-based parsing for signature DSL
 
-### 2.3 Prediction Modules (Priority: HIGH)
+### 3.3 Prediction Modules (Priority: HIGH)
 
 | Component | Python LOC | Complexity | Notes |
 |-----------|------------|------------|-------|
 | `Predict` | ~240 | Medium | Core module, uses signature + adapter |
 | `ChainOfThought` | ~80 | Low | Extends Predict, adds reasoning field |
 | `ReAct` | ~200 | Medium | Tool-using agent pattern |
-| `CodeAct` | ~150 | Medium | Code execution variant |
-| `ProgramOfThought` | ~150 | Medium | Generates executable code |
+| `CodeAct` | ~150 | Medium | Code execution variant (optional) |
+| `ProgramOfThought` | ~150 | Medium | Generates executable code (optional) |
 | `Refine` | ~100 | Low | Iterative refinement |
 | `Parallel` | ~150 | Medium | Concurrent execution |
 | `BestOfN` | ~100 | Low | Multiple sampling |
 
-**Implementation Note**: These are mostly straightforward OOP with template method patterns.
-
-### 2.4 Adapters (Priority: HIGH)
+### 3.4 Adapters (Priority: HIGH)
 
 | Component | Python LOC | Complexity | Notes |
 |-----------|------------|------------|-------|
@@ -104,190 +339,32 @@ DSPy is a framework for programming language models declaratively, providing:
 | `XMLAdapter` | ~150 | Medium | XML-based output parsing |
 | `TwoStepAdapter` | ~100 | Low | Multi-step processing |
 
-**Key Responsibility**: Convert Signature → LM messages, Parse LM output → typed fields
-
-### 2.5 LM Client Layer (Priority: HIGH)
+### 3.5 LM Client Layer (Priority: HIGH)
 
 | Component | Python LOC | Complexity | Notes |
 |-----------|------------|------------|-------|
-| `LM` | ~400 | High | Main LM wrapper using LiteLLM |
+| `LM` | ~400 | High | Main LM wrapper |
 | `BaseLM` | ~100 | Low | Abstract interface |
 | `Provider` | ~150 | Medium | Provider-specific logic |
-| `Cache` | ~200 | Medium | Request caching with diskcache |
+| `Cache` | ~200 | Medium | Request caching |
 | `Embedder` | ~150 | Medium | Embedding client |
 
-**Major Dependency**: LiteLLM (Python multi-provider abstraction)
+**Strategy**: Use LangChain4j for the heavy lifting, wrap with DSPy4J interface
 
-**Java Alternatives**:
-- **LangChain4j**: Java equivalent with multi-provider support
-- **OpenAI Java SDK**: Official OpenAI client
-- **Custom HTTP clients**: Using OkHttp or Java HTTP Client for direct API calls
+### 3.6 Teleprompters/Optimizers (Priority: MEDIUM)
 
-### 2.6 Teleprompters/Optimizers (Priority: MEDIUM)
-
-| Component | Python LOC | Complexity | Notes |
-|-----------|------------|------------|-------|
-| `Teleprompter` (base) | ~50 | Low | Abstract optimizer |
-| `BootstrapFewShot` | ~270 | Medium | Core few-shot bootstrapping |
-| `LabeledFewShot` | ~100 | Low | Simple labeled examples |
-| `MIPROv2` | ~500 | High | Multi-stage instruction proposal |
-| `SIMBA` | ~400 | High | Prompt evolution |
-| `GEPA` | ~600 | Very High | External dependency (gepa library) |
-| `COPRO` | ~300 | Medium | Co-adaptation |
-| `BetterTogether` | ~200 | Medium | Ensemble optimization |
-| `BootstrapFinetune` | ~250 | Medium | Fine-tuning support |
-
-**Note**: GEPA depends on external `gepa` library - may need separate sub-project
-
-### 2.7 Utilities (Priority: MEDIUM-LOW)
-
-| Component | Notes |
-|-----------|-------|
-| `Settings` | Thread-local configuration using `contextvars` → Java ThreadLocal |
-| `Callbacks` | Event hooks → Java functional interfaces |
-| `Hasher` | xxhash-based → Use xxHash4j |
-| `Caching` | diskcache → Caffeine or Ehcache |
-| `Parallelizer` | ThreadPoolExecutor → Java ExecutorService |
-| `Serialization` | cloudpickle → Jackson/Kryo |
-
----
-
-## 3. Python-to-Java Translation Patterns
-
-### 3.1 Metaclass → Factory/Builder Pattern
-
-**Python**:
-```python
-class ProgramMeta(type):
-    def __call__(cls, *args, **kwargs):
-        obj = cls.__new__(cls)
-        Module._base_init(obj)
-        cls.__init__(obj, *args, **kwargs)
-        return obj
-```
-
-**Java**:
-```java
-public abstract class Module {
-    // Template method pattern
-    protected Module() {
-        baseInit();  // Called before subclass constructor body
-    }
-
-    private void baseInit() {
-        this.callbacks = new ArrayList<>();
-        this.history = new ArrayList<>();
-    }
-
-    public abstract Prediction forward(Map<String, Object> inputs);
-}
-```
-
-### 3.2 Pydantic Signatures → Java Annotations + Builder
-
-**Python**:
-```python
-class QA(dspy.Signature):
-    question: str = InputField()
-    answer: str = OutputField()
-```
-
-**Java**:
-```java
-@Signature(instructions = "Answer the question")
-public interface QA {
-    @InputField(desc = "The question to answer")
-    String question();
-
-    @OutputField(desc = "The answer")
-    String answer();
-}
-
-// Or builder-based:
-Signature qa = Signature.builder()
-    .input("question", String.class)
-    .output("answer", String.class)
-    .instructions("Answer the question")
-    .build();
-```
-
-### 3.3 Dynamic Signature Creation
-
-**Python**:
-```python
-sig = dspy.Signature("question, context -> answer")
-```
-
-**Java Options**:
-
-**Option A - Runtime parsing (simpler)**:
-```java
-Signature sig = Signature.parse("question, context -> answer");
-// Returns a Signature object with Map<String, FieldInfo>
-```
-
-**Option B - ByteBuddy (dynamic class generation)**:
-```java
-Class<?> sigClass = new ByteBuddy()
-    .subclass(Signature.class)
-    .annotateType(AnnotationDescription.Builder.ofType(SignatureDef.class)
-        .define("inputs", new String[]{"question", "context"})
-        .define("outputs", new String[]{"answer"})
-        .build())
-    .make()
-    .load(getClassLoader())
-    .getLoaded();
-```
-
-### 3.4 contextvars → ThreadLocal + Context
-
-**Python**:
-```python
-# Using contextvars for async-safe thread-local storage
-thread_local_overrides: ContextVar = ContextVar('thread_local_overrides', default={})
-
-with settings.context(lm=my_lm):
-    result = module(input)
-```
-
-**Java**:
-```java
-public class Settings {
-    private static final ThreadLocal<SettingsContext> context =
-        ThreadLocal.withInitial(SettingsContext::new);
-
-    public static <T> T withContext(SettingsContext ctx, Supplier<T> action) {
-        SettingsContext previous = context.get();
-        try {
-            context.set(ctx);
-            return action.get();
-        } finally {
-            context.set(previous);
-        }
-    }
-}
-```
-
-### 3.5 **kwargs → Builder/Config objects
-
-**Python**:
-```python
-def __init__(self, signature, **config):
-    self.config = config
-```
-
-**Java**:
-```java
-public class PredictConfig {
-    private final Double temperature;
-    private final Integer maxTokens;
-    // ... builder pattern
-}
-
-public Predict(Signature signature, PredictConfig config) {
-    this.config = config;
-}
-```
+| Component | Python LOC | Complexity | External Deps | Priority |
+|-----------|------------|------------|---------------|----------|
+| `Teleprompter` (base) | ~50 | Low | None | Phase 3 |
+| `LabeledFewShot` | ~100 | Low | None | Phase 3 |
+| `BootstrapFewShot` | ~270 | Medium | None | Phase 3 |
+| `KNNFewShot` | ~150 | Medium | Embeddings | Phase 3 |
+| **`GEPA`** | ~600 | Very High | `gepa` library | **Phase 3-4** |
+| `MIPROv2` | ~800 | High | `optuna` | Phase 4 |
+| `COPRO` | ~300 | Medium | None | Phase 4 |
+| `BetterTogether` | ~200 | Medium | None | Phase 4 |
+| `SIMBA` | ~400 | High | None | Phase 4 |
+| `BootstrapFinetune` | ~250 | Medium | Provider APIs | Phase 5 |
 
 ---
 
@@ -295,81 +372,95 @@ public Predict(Signature signature, PredictConfig config) {
 
 | Python Dependency | Purpose | Java Replacement |
 |------------------|---------|------------------|
-| `litellm` | Multi-provider LLM client | LangChain4j, OpenAI Java SDK, or custom |
+| `litellm` | Multi-provider LLM client | **LangChain4j** |
 | `pydantic` | Validation, serialization | Jackson + Jakarta Validation |
-| `openai` | OpenAI API | OpenAI Java SDK |
-| `anthropic` | Claude API | Anthropic Java SDK |
-| `optuna` | Hyperparameter optimization | Optuna4J (limited) or custom |
+| `openai` | OpenAI API | LangChain4j OpenAI module |
+| `anthropic` | Claude API | LangChain4j Anthropic module |
+| `optuna` | Hyperparameter optimization | Custom TPE or Smile/Tribuo |
 | `diskcache` | Disk-based caching | Caffeine + custom disk layer |
-| `cloudpickle` | Serialization | Kryo, Jackson, or Java Serialization |
-| `tenacity` | Retry logic | Resilience4j or Failsafe |
-| `tqdm` | Progress bars | ProgressBar for Java |
-| `numpy` | Numerical arrays | Nd4j or primitive arrays |
+| `cloudpickle` | Serialization | Jackson or Kryo |
+| `tenacity` | Retry logic | Resilience4j |
+| `tqdm` | Progress bars | ProgressBar (me.tongfei) |
+| `numpy` | Numerical arrays | Primitive arrays or Nd4j |
 | `xxhash` | Fast hashing | xxHash4j |
-| `regex` | Enhanced regex | Java Pattern (may need extension) |
+| `regex` | Enhanced regex | Java Pattern |
 | `json-repair` | JSON fixing | Custom implementation |
-| `gepa` | GEPA optimizer | Needs porting (sub-project) |
+| `gepa` | GEPA optimizer | **Port as sub-project** |
 
 ---
 
 ## 5. Proposed Package Structure
 
 ```
-com.dspy4j/
-├── core/
-│   ├── Example.java
-│   ├── Prediction.java
-│   ├── Module.java
-│   ├── BaseModule.java
-│   └── Parameter.java
-├── signatures/
-│   ├── Signature.java
-│   ├── SignatureBuilder.java
-│   ├── SignatureParser.java
-│   ├── Field.java
-│   ├── InputField.java
-│   └── OutputField.java
-├── predict/
-│   ├── Predict.java
-│   ├── ChainOfThought.java
-│   ├── ReAct.java
-│   ├── CodeAct.java
-│   ├── ProgramOfThought.java
-│   ├── Refine.java
-│   ├── Parallel.java
-│   └── BestOfN.java
-├── adapters/
-│   ├── Adapter.java
-│   ├── ChatAdapter.java
-│   ├── JsonAdapter.java
-│   └── XmlAdapter.java
-├── clients/
-│   ├── LM.java
-│   ├── BaseLM.java
-│   ├── Provider.java
-│   ├── OpenAIProvider.java
-│   ├── AnthropicProvider.java
-│   └── Cache.java
-├── optimizers/  (teleprompters)
-│   ├── Optimizer.java
-│   ├── BootstrapFewShot.java
-│   ├── LabeledFewShot.java
-│   ├── MIPROv2.java
-│   └── ...
-├── retrievers/
-│   ├── Retriever.java
-│   ├── EmbeddingsRetriever.java
-│   └── ...
-├── evaluate/
-│   ├── Evaluator.java
-│   └── Metrics.java
-├── streaming/
-│   └── StreamListener.java
-└── utils/
-    ├── Settings.java
-    ├── Callbacks.java
-    ├── Hasher.java
-    └── Serialization.java
+dspy4j/
+├── pom.xml (parent)
+├── dspy4j-core/
+│   ├── pom.xml
+│   └── src/main/java/com/dspy4j/
+│       ├── core/
+│       │   ├── Example.java
+│       │   ├── Prediction.java
+│       │   ├── Module.java
+│       │   ├── BaseModule.java
+│       │   └── Parameter.java
+│       ├── signatures/
+│       │   ├── Signature.java
+│       │   ├── SignatureBuilder.java
+│       │   ├── SignatureParser.java
+│       │   ├── Field.java
+│       │   ├── InputField.java (annotation)
+│       │   └── OutputField.java (annotation)
+│       ├── predict/
+│       │   ├── Predict.java
+│       │   ├── ChainOfThought.java
+│       │   ├── ReAct.java
+│       │   ├── Refine.java
+│       │   ├── Parallel.java
+│       │   └── BestOfN.java
+│       ├── adapters/
+│       │   ├── Adapter.java
+│       │   ├── ChatAdapter.java
+│       │   ├── JsonAdapter.java
+│       │   └── XmlAdapter.java
+│       ├── clients/
+│       │   ├── LM.java
+│       │   ├── BaseLM.java
+│       │   ├── LMConfig.java
+│       │   └── Cache.java
+│       ├── evaluate/
+│       │   ├── Evaluator.java
+│       │   └── Metrics.java
+│       └── utils/
+│           ├── Settings.java
+│           ├── Callbacks.java
+│           └── Hasher.java
+├── dspy4j-optimizers/
+│   ├── pom.xml
+│   └── src/main/java/com/dspy4j/optimizers/
+│       ├── Optimizer.java
+│       ├── LabeledFewShot.java
+│       ├── BootstrapFewShot.java
+│       ├── KNNFewShot.java
+│       └── MIPROv2.java (later)
+├── dspy4j-gepa/  (sub-project for GEPA)
+│   ├── pom.xml
+│   └── src/main/java/com/dspy4j/gepa/
+│       ├── GEPA.java
+│       ├── GEPAResult.java
+│       └── evolution/
+│           ├── Proposer.java
+│           └── Selector.java
+├── dspy4j-sandbox/  (optional: code execution)
+│   ├── pom.xml
+│   └── src/main/java/com/dspy4j/sandbox/
+│       ├── CodeExecutor.java
+│       ├── ProgramOfThought.java
+│       └── CodeAct.java
+└── dspy4j-langchain4j/  (LangChain4j integration)
+    ├── pom.xml
+    └── src/main/java/com/dspy4j/langchain4j/
+        ├── LangChain4jLM.java
+        └── LangChain4jProvider.java
 ```
 
 ---
@@ -379,168 +470,232 @@ com.dspy4j/
 ### Phase 1: Core Foundation (Weeks 1-4)
 **Goal**: Minimal viable DSPy - can run `Predict` with signatures
 
-1. **Core Primitives**
+1. **Project Setup**
+   - [ ] Maven multi-module project structure
+   - [ ] CI/CD with GitHub Actions
+   - [ ] JUnit 5 + AssertJ + Mockito setup
+
+2. **Core Primitives**
    - [ ] `Example` - Dictionary-like data container
    - [ ] `Prediction` - LM output container
    - [ ] `BaseModule` - Module traversal infrastructure
    - [ ] `Module` - Main module class with template methods
 
-2. **Signature System (Basic)**
-   - [ ] `Field`, `InputField`, `OutputField`
-   - [ ] `Signature` - Basic implementation with builder
+3. **Signature System (Hybrid)**
+   - [ ] `@InputField`, `@OutputField` annotations
+   - [ ] `Signature` interface + implementation
+   - [ ] `SignatureBuilder` for dynamic creation
    - [ ] `SignatureParser` - Parse "input -> output" strings
 
-3. **LM Client (Single Provider)**
+4. **LM Client (OpenAI/Azure)**
    - [ ] `BaseLM` interface
-   - [ ] `LM` - OpenAI implementation first
-   - [ ] Basic caching layer
+   - [ ] `LM` implementation using LangChain4j
+   - [ ] Caffeine-based caching layer
 
-4. **Adapters**
+5. **Adapters**
    - [ ] `Adapter` base class
    - [ ] `ChatAdapter` - Default implementation
 
-5. **Settings**
-   - [ ] Thread-local settings with context support
+6. **Settings & Utilities**
+   - [ ] `Settings` - ThreadLocal-based context
+   - [ ] Basic callback system
 
-**Deliverable**: Can execute `Predict("question -> answer").call(question: "What is 2+2?")`
+**Deliverable**:
+```java
+var predict = new Predict(Signature.parse("question -> answer"));
+var result = predict.call(Map.of("question", "What is 2+2?"));
+System.out.println(result.get("answer")); // "4"
+```
 
 ### Phase 2: Prediction Modules (Weeks 5-8)
 **Goal**: All major prediction strategies working
 
 1. **Prediction Modules**
-   - [ ] `ChainOfThought`
-   - [ ] `ReAct` (requires tool support)
-   - [ ] `ProgramOfThought`
-   - [ ] `Refine`
-   - [ ] `Parallel`
-   - [ ] `BestOfN`
+   - [ ] `ChainOfThought` - Add reasoning field
+   - [ ] `ReAct` - Tool-using agent (with tool interface)
+   - [ ] `Refine` - Iterative refinement
+   - [ ] `Parallel` - Concurrent execution
+   - [ ] `BestOfN` - Multiple sampling
 
 2. **Additional Adapters**
-   - [ ] `JsonAdapter`
-   - [ ] `XmlAdapter`
+   - [ ] `JsonAdapter` - JSON output parsing
+   - [ ] `XmlAdapter` - XML output parsing
 
 3. **Enhanced LM Client**
-   - [ ] Multi-provider support (Anthropic, Azure)
-   - [ ] Retry logic (Resilience4j)
-   - [ ] Streaming support
-
-4. **Utilities**
-   - [ ] Callback system
+   - [ ] Resilience4j retry logic
+   - [ ] Streaming support (CompletableFuture-based)
    - [ ] Usage tracking
 
-**Deliverable**: ChainOfThought, ReAct patterns working with multiple LM providers
+**Deliverable**: ChainOfThought, ReAct patterns working
 
 ### Phase 3: Optimization (Weeks 9-14)
-**Goal**: Core optimizers working
+**Goal**: Core optimizers working, including GEPA
 
 1. **Basic Optimizers**
-   - [ ] `LabeledFewShot`
-   - [ ] `BootstrapFewShot`
-   - [ ] `KNNFewShot`
+   - [ ] `Optimizer` base class (Teleprompter equivalent)
+   - [ ] `LabeledFewShot` - Simple labeled examples
+   - [ ] `BootstrapFewShot` - Core few-shot bootstrapping
+   - [ ] `KNNFewShot` - K-nearest neighbor retrieval
 
-2. **Advanced Optimizers**
-   - [ ] `MIPROv2`
-   - [ ] `COPRO`
-   - [ ] `BetterTogether`
+2. **GEPA (Sub-project)**
+   - [ ] Port `gepa` core evolutionary algorithm
+   - [ ] `GEPA` optimizer integration
+   - [ ] Reflection-based prompt evolution
 
 3. **Evaluation Framework**
-   - [ ] `Evaluate` class
-   - [ ] Standard metrics (EM, F1)
+   - [ ] `Evaluator` class
+   - [ ] Standard metrics (EM, F1, semantic similarity)
 
 4. **Serialization**
-   - [ ] State save/load for modules
+   - [ ] State save/load for modules (Jackson-based)
    - [ ] Compiled program persistence
 
-**Deliverable**: Can compile/optimize DSPy programs
+**Deliverable**: BootstrapFewShot and GEPA optimization working
 
 ### Phase 4: Advanced Features (Weeks 15-20)
 **Goal**: Feature parity with Python DSPy
 
-1. **Retrievers**
+1. **MIPROv2 Optimizer**
+   - [ ] Custom TPE sampler implementation
+   - [ ] Full MIPROv2 port
+
+2. **Other Optimizers**
+   - [ ] `COPRO` - Co-adaptation
+   - [ ] `BetterTogether` - Ensemble optimization
+   - [ ] `SIMBA` - Prompt evolution
+
+3. **Retrievers** (if needed)
    - [ ] `Embeddings` retriever
    - [ ] Vector DB integrations
 
-2. **Advanced Optimizers**
-   - [ ] `SIMBA`
-   - [ ] `GEPA` (may be separate sub-project)
-   - [ ] `BootstrapFinetune`
-
-3. **Code Execution**
-   - [ ] `PythonInterpreter` equivalent (GraalJS for JavaScript?)
-   - [ ] `CodeAct` with safe execution
-
-4. **Datasets**
-   - [ ] DataLoader infrastructure
-   - [ ] Standard dataset loaders
+4. **Code Execution (Optional Sub-module)**
+   - [ ] GraalJS sandbox
+   - [ ] `ProgramOfThought` (JavaScript-based)
+   - [ ] Security documentation
 
 ### Phase 5: Polish & Production (Weeks 21-24)
 **Goal**: Production-ready library
 
 1. **Performance optimization**
-2. **Comprehensive testing**
-3. **Documentation**
+2. **Comprehensive testing** (aim for 80%+ coverage)
+3. **Documentation** (Javadoc + user guide)
 4. **Play Framework integration examples**
 5. **Maven Central publication**
 
 ---
 
-## 7. Key Technical Decisions Needed
+## 7. Finalized Technical Decisions
 
-### 7.1 Signature System Approach
+### 7.1 Signature System: Hybrid Approach ✓
 
-**Option A: Interface + Annotations (Static)**
+**Static (Annotation-based)**:
 ```java
-@Signature
+@Signature(instructions = "Answer the question based on context")
 public interface QASignature {
-    @InputField String question();
-    @OutputField String answer();
+    @InputField(desc = "The question to answer")
+    String question();
+
+    @InputField(desc = "Context to use")
+    String context();
+
+    @OutputField(desc = "The answer")
+    String answer();
+}
+
+var predict = new Predict(QASignature.class);
+```
+
+**Dynamic (Builder-based)**:
+```java
+var sig = Signature.builder()
+    .input("question", String.class, "The question to answer")
+    .input("context", String.class, "Context to use")
+    .output("answer", String.class, "The answer")
+    .instructions("Answer the question based on context")
+    .build();
+
+var predict = new Predict(sig);
+```
+
+**String parsing (convenience)**:
+```java
+var sig = Signature.parse("question, context -> answer");
+var predict = new Predict(sig);
+```
+
+### 7.2 LM Provider: LangChain4j Wrapper ✓
+
+```java
+// Use LangChain4j for the heavy lifting
+public class LangChain4jLM implements BaseLM {
+    private final ChatLanguageModel model;
+
+    public LangChain4jLM(String modelName) {
+        this.model = OpenAiChatModel.builder()
+            .apiKey(System.getenv("OPENAI_API_KEY"))
+            .modelName(modelName)
+            .build();
+    }
+
+    // For Azure
+    public static LangChain4jLM azure(String deploymentName, String endpoint) {
+        var model = AzureOpenAiChatModel.builder()
+            .apiKey(System.getenv("AZURE_OPENAI_API_KEY"))
+            .endpoint(endpoint)
+            .deploymentName(deploymentName)
+            .build();
+        return new LangChain4jLM(model);
+    }
 }
 ```
-- Pros: Type-safe, IDE support, compile-time validation
-- Cons: No dynamic creation, requires pre-defined interfaces
 
-**Option B: Builder Pattern (Dynamic)**
+### 7.3 Async Model: CompletableFuture ✓
+
 ```java
-Signature sig = Signature.of("question", "context").returns("answer");
-```
-- Pros: Flexible, matches Python API closely
-- Cons: Less type safety, runtime errors
+public interface Predict {
+    // Synchronous (can run on virtual threads for scaling)
+    Prediction call(Map<String, Object> inputs);
 
-**Option C: Hybrid**
-- Support both approaches
-- Recommended for maximum flexibility
+    // Asynchronous
+    CompletableFuture<Prediction> callAsync(Map<String, Object> inputs);
 
-### 7.2 LM Provider Abstraction
-
-**Option A: Use LangChain4j**
-- Pros: Mature, multi-provider, active community
-- Cons: Additional dependency, may not match DSPy's exact needs
-
-**Option B: Build custom abstraction**
-- Pros: Full control, DSPy-optimized
-- Cons: More work, reinventing wheel
-
-**Recommendation**: Start with custom minimal abstraction, consider LangChain4j integration later
-
-### 7.3 Async Support
-
-**Option A: Java CompletableFuture**
-```java
-CompletableFuture<Prediction> predict(String input);
+    // Batch (uses configured executor)
+    List<Prediction> batch(List<Example> examples);
+    CompletableFuture<List<Prediction>> batchAsync(List<Example> examples);
+}
 ```
 
-**Option B: Project Reactor (Reactive)**
-```java
-Mono<Prediction> predict(String input);
-```
+### 7.4 Testing Strategy ✓
 
-**Option C: Virtual Threads (JDK 21)**
-```java
-// Sync API that scales with virtual threads
-Prediction predict(String input);  // Just use virtual threads
+```xml
+<!-- pom.xml test dependencies -->
+<dependencies>
+    <dependency>
+        <groupId>org.junit.jupiter</groupId>
+        <artifactId>junit-jupiter</artifactId>
+        <version>5.10.0</version>
+        <scope>test</scope>
+    </dependency>
+    <dependency>
+        <groupId>org.assertj</groupId>
+        <artifactId>assertj-core</artifactId>
+        <version>3.24.2</version>
+        <scope>test</scope>
+    </dependency>
+    <dependency>
+        <groupId>org.mockito</groupId>
+        <artifactId>mockito-core</artifactId>
+        <version>5.5.0</version>
+        <scope>test</scope>
+    </dependency>
+    <dependency>
+        <groupId>org.wiremock</groupId>
+        <artifactId>wiremock</artifactId>
+        <version>3.3.1</version>
+        <scope>test</scope>
+    </dependency>
+</dependencies>
 ```
-
-**Recommendation**: Virtual Threads for JDK 21+ - simpler API, better matches Python's async/await
 
 ---
 
@@ -548,68 +703,54 @@ Prediction predict(String input);  // Just use virtual threads
 
 | Risk | Impact | Mitigation |
 |------|--------|------------|
-| Pydantic complexity | High | Start with simplified validation, iterate |
-| Metaclass patterns | Medium | Use factory + template patterns |
-| LiteLLM dependency | High | Abstract early, support major providers first |
-| Dynamic typing in Python | Medium | Use `Object` + runtime checks where needed |
-| GEPA external dependency | Medium | Defer to sub-project |
-| Performance parity | Medium | Profile early, optimize hot paths |
-| Test coverage | Medium | Port Python tests as we go |
+| GEPA library complexity | High | Dedicate time, may simplify initial version |
+| LangChain4j API changes | Medium | Abstract behind our interface |
+| MIPROv2 optuna dependency | Medium | Implement simplified TPE first |
+| Code execution security | High | Make it optional, sandbox thoroughly |
+| Performance vs Python | Medium | Profile early, optimize hot paths |
+| Test coverage | Medium | Enforce coverage thresholds in CI |
 
 ---
 
 ## 9. Success Criteria
 
 ### Milestone 1 (Phase 1 Complete)
-- [ ] Basic Predict module works with OpenAI
-- [ ] Signature parsing from strings
+- [ ] `Predict` module works with OpenAI/Azure
+- [ ] Both annotation and builder signatures work
 - [ ] ChatAdapter produces valid prompts
+- [ ] 70%+ test coverage
 
 ### Milestone 2 (Phase 2 Complete)
-- [ ] ChainOfThought example runs
-- [ ] ReAct agent with tools works
-- [ ] Multiple LM providers supported
+- [ ] `ChainOfThought` example runs
+- [ ] `ReAct` agent with tools works
+- [ ] Streaming responses work
 
 ### Milestone 3 (Phase 3 Complete)
-- [ ] BootstrapFewShot optimization works
+- [ ] `BootstrapFewShot` optimization works
+- [ ] `GEPA` optimizer works
 - [ ] Programs can be saved/loaded
-- [ ] Evaluation framework functional
+- [ ] 80%+ test coverage
 
 ### Milestone 4 (Phase 4 Complete)
 - [ ] Feature parity with core Python DSPy
+- [ ] `MIPROv2` works
 - [ ] Play Framework integration documented
 - [ ] Production-ready for OMQ integration
 
 ---
 
-## 10. Questions for Clarification
+## 10. Next Steps
 
-1. **Priority providers**: Which LM providers are most important? (OpenAI, Anthropic, Azure, local models?)
-
-2. **Code execution**: Do you need `CodeAct`/`ProgramOfThought` that executes generated code? Security considerations?
-
-3. **Optimizers priority**: Which optimizers are most important for your use case? (BootstrapFewShot is core, MIPROv2/GEPA are advanced)
-
-4. **Streaming**: Is streaming LM responses important for your Play-based servers?
-
-5. **Existing infrastructure**: Do you have existing LM client code we should integrate with?
-
-6. **Build system**: Maven or Gradle preference?
-
-7. **Testing**: JUnit 5? What test coverage expectations?
+1. ✅ **Technical decisions finalized**
+2. **Set up Maven project structure**
+3. **Create GitHub repository** (or directory in existing repo)
+4. **Implement Phase 1 core primitives**
+5. **Set up CI/CD pipeline**
+6. **Create first integration test with OpenAI**
 
 ---
 
-## 11. Next Steps
-
-1. **Finalize technical decisions** (Section 7)
-2. **Set up project structure** with build system
-3. **Begin Phase 1 implementation**
-4. **Establish CI/CD pipeline**
-5. **Create integration tests with real LMs**
-
----
-
-*Document Version: 1.0*
+*Document Version: 2.0*
 *Date: 2024*
 *Author: Claude Code Analysis*
+*Status: Decisions Finalized*
